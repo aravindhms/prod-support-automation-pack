@@ -1,40 +1,58 @@
 import logging
 import os
+from logging.handlers import RotatingFileHandler
+from pathlib import Path
 
-def setup_logger(name, log_file="automation.log", level=logging.INFO):
-    """
-    Sets up a logger that writes to both console and a file.
-    
-    Args:
-        name (str): Name of the logger (usually __name__).
-        log_file (str): Path to the log file.
-        level (int): Logging level (default: logging.INFO).
-        
-    Returns:
-        logging.Logger: Configured logger instance.
-    """
-    # Create a custom logger
+
+def _resolve_log_level(level: int | str) -> int:
+    """Convert an integer or string log level into a valid logging level."""
+    env_level = os.getenv("LOG_LEVEL")
+    candidate = env_level if env_level else level
+    if isinstance(candidate, int):
+        return candidate
+    return getattr(logging, str(candidate).upper(), logging.INFO)
+
+
+def setup_logger(
+    name: str,
+    log_file: str | None = None,
+    level: int | str = logging.INFO,
+    max_bytes: int = 5 * 1024 * 1024,
+    backup_count: int = 3,
+) -> logging.Logger:
+    """Set up a logger that writes to both console and a rotating log file."""
+    resolved_level = _resolve_log_level(level)
+    resolved_log_file = log_file or os.getenv("LOG_FILE") or "automation.log"
+
     logger = logging.getLogger(name)
-    logger.setLevel(level)
-    
-    # Avoid adding handlers multiple times if logger is already configured
-    if logger.hasHandlers():
+    logger.setLevel(resolved_level)
+    logger.propagate = False
+
+    if logger.handlers:
         return logger
 
-    # Create handlers
-    c_handler = logging.StreamHandler()
-    f_handler = logging.FileHandler(log_file)
-    c_handler.setLevel(level)
-    f_handler.setLevel(level)
+    log_path = Path(resolved_log_file)
+    if log_path.parent and str(log_path.parent) not in ("", "."):
+        log_path.parent.mkdir(parents=True, exist_ok=True)
 
-    # Create formatters and add it to handlers
-    c_format = logging.Formatter('%(asctime)s - %(levelname)s - %(message)s')
-    f_format = logging.Formatter('%(asctime)s - %(name)s - %(levelname)s - %(message)s')
-    c_handler.setFormatter(c_format)
-    f_handler.setFormatter(f_format)
+    console_handler = logging.StreamHandler()
+    console_handler.setLevel(resolved_level)
+    console_handler.setFormatter(
+        logging.Formatter("%(asctime)s - %(levelname)s - %(message)s")
+    )
 
-    # Add handlers to the logger
-    logger.addHandler(c_handler)
-    logger.addHandler(f_handler)
+    file_handler = RotatingFileHandler(
+        log_path,
+        maxBytes=max_bytes,
+        backupCount=backup_count,
+        encoding="utf-8",
+    )
+    file_handler.setLevel(resolved_level)
+    file_handler.setFormatter(
+        logging.Formatter("%(asctime)s - %(name)s - %(levelname)s - %(message)s")
+    )
+
+    logger.addHandler(console_handler)
+    logger.addHandler(file_handler)
 
     return logger

@@ -1,49 +1,67 @@
 #!/bin/bash
+set -euo pipefail
 
 # Log Archiver Script
 # Archives logs older than N days into a tar.gz file and deletes the originals.
-# Usage: ./log_archiver.sh <log_directory> <retention_days>
+# Usage: ./log_archiver.sh [--dry-run] <log_directory> <retention_days>
 
-LOG_DIR=$1
-DAYS=$2
-ARCHIVE_DIR="$LOG_DIR/archive"
-TIMESTAMP=$(date +"%Y%m%d_%H%M%S")
-LOG_FILE="archiver.log"
+DRY_RUN=0
+if [ "${1:-}" = "--dry-run" ]; then
+    DRY_RUN=1
+    shift
+fi
+
+LOG_DIR="${1:-}"
+DAYS="${2:-}"
 
 if [ -z "$LOG_DIR" ] || [ -z "$DAYS" ]; then
-    echo "Usage: $0 <log_directory> <retention_days>"
+    echo "Usage: $0 [--dry-run] <log_directory> <retention_days>" >&2
+    exit 1
+fi
+
+if ! [[ "$DAYS" =~ ^[0-9]+$ ]]; then
+    echo "Error: retention_days must be a non-negative integer, got '$DAYS'." >&2
     exit 1
 fi
 
 if [ ! -d "$LOG_DIR" ]; then
-    echo "Error: Directory '$LOG_DIR' does not exist."
+    echo "Error: Directory '$LOG_DIR' does not exist." >&2
     exit 1
 fi
 
-# Create archive directory if it doesn't exist
+ARCHIVE_DIR="$LOG_DIR/archive"
+TIMESTAMP=$(date +"%Y%m%d_%H%M%S")
+LOG_FILE="${LOG_FILE:-$ARCHIVE_DIR/archiver.log}"
+
 mkdir -p "$ARCHIVE_DIR"
 
-echo "$(date): Starting archival for logs older than $DAYS days in $LOG_DIR" | tee -a "$LOG_FILE"
+log_msg() {
+    echo "$(date): $1" | tee -a "$LOG_FILE"
+}
 
-# Find files older than N days (excluding the archive dir itself)
-FILES=$(find "$LOG_DIR" -maxdepth 1 -type f -mtime +$DAYS)
+log_msg "Starting archival for logs older than $DAYS days in $LOG_DIR"
 
-if [ -z "$FILES" ]; then
-    echo "$(date): No files found older than $DAYS days." | tee -a "$LOG_FILE"
+mapfile -d '' FILES < <(find "$LOG_DIR" -maxdepth 1 -type f -mtime +"$DAYS" -print0)
+
+if [ ${#FILES[@]} -eq 0 ]; then
+    log_msg "No files found older than $DAYS days."
     exit 0
 fi
 
-# Create Archive
 ARCHIVE_NAME="logs_archive_${TIMESTAMP}.tar.gz"
-tar -czf "$ARCHIVE_DIR/$ARCHIVE_NAME" $FILES
+ARCHIVE_PATH="$ARCHIVE_DIR/$ARCHIVE_NAME"
 
-if [ $? -eq 0 ]; then
-    echo "$(date): Successfully archived to $ARCHIVE_DIR/$ARCHIVE_NAME" | tee -a "$LOG_FILE"
-    
-    # Delete original files
-    rm $FILES
-    echo "$(date): Deleted original files." | tee -a "$LOG_FILE"
+if [ "$DRY_RUN" -eq 1 ]; then
+    log_msg "[DRY-RUN] Would archive ${#FILES[@]} file(s) to $ARCHIVE_PATH:"
+    printf '  %s\n' "${FILES[@]}"
+    exit 0
+fi
+
+if tar -czf "$ARCHIVE_PATH" -- "${FILES[@]}"; then
+    log_msg "Successfully archived ${#FILES[@]} file(s) to $ARCHIVE_PATH"
+    rm -f -- "${FILES[@]}"
+    log_msg "Deleted original files."
 else
-    echo "$(date): Failed to create archive." | tee -a "$LOG_FILE"
+    log_msg "Failed to create archive."
     exit 1
 fi

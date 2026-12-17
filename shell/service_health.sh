@@ -1,5 +1,28 @@
 #!/bin/bash
-SERVICES=(nginx sshd)
+set -euo pipefail
+
+# Quick systemd service health check
+# Usage: ./service_health.sh [service1 service2 ...]
+
+if [ $# -gt 0 ]; then
+    SERVICES=("$@")
+else
+    SERVICES=(nginx sshd)
+fi
+
+if ! command -v systemctl >/dev/null 2>&1; then
+    echo "Error: systemctl not found on this host." >&2
+    exit 3
+fi
+
+FAILED=0
 for S in "${SERVICES[@]}"; do
-  systemctl is-active --quiet $S && echo "$S OK" || echo "$S DOWN"
+    if systemctl is-active --quiet "$S"; then
+        echo "$S OK"
+    else
+        echo "$S DOWN"
+        FAILED=1
+    fi
 done
+
+exit "$FAILED"

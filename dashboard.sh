@@ -1,161 +1,225 @@
 #!/bin/bash
 #
 # System Vitals Dashboard
-# A dependency-free terminal dashboard for Linux/Unix
+# A dependency-free terminal dashboard for Linux
 #
 
-# --- Setup & Cleanup ---
+# --- CLI Options ---
+PING_TARGET="${PING_TARGET:-8.8.8.8}"
+REFRESH_INTERVAL="${REFRESH_INTERVAL:-10}"
+RUN_ONCE=0
+SERVICES_STR="${SERVICES_LIST:-sshd systemd-journald systemd-resolved systemd-logind docker cron}"
 
-# Exit on error? No, we want to keep running even if one command fails momentarily
-# set -e 
+usage() {
+    echo "Usage: $0 [options] [ping_target]"
+    echo "  --interval <sec>     Refresh interval in seconds (default: 10)"
+    echo "  --ping <host>        Ping target for latency check (default: 8.8.8.8)"
+    echo "  --services \"a b\"     Space-separated systemd services to monitor"
+    echo "  --once               Render one frame and exit"
+    echo "  -h, --help           Show this help message"
+}
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --interval)
+            REFRESH_INTERVAL="${2:-10}"
+            shift 2
+            ;;
+        --ping)
+            PING_TARGET="${2:-8.8.8.8}"
+            shift 2
+            ;;
+        --services)
+            SERVICES_STR="${2:-$SERVICES_STR}"
+            shift 2
+            ;;
+        --once)
+            RUN_ONCE=1
+            shift
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        *)
+            PING_TARGET="$1"
+            shift
+            ;;
+    esac
+done
+
+read -r -a SERVICES <<< "$SERVICES_STR"
+
+if [ ! -r /proc/stat ] || [ ! -r /proc/net/dev ]; then
+    echo "Error: /proc filesystem not available. dashboard.sh requires Linux." >&2
+    exit 1
+fi
+
+# --- Safe tput helpers ---
+safe_tput() {
+    if [ -n "${TERM:-}" ] && [ "$TERM" != "dumb" ]; then
+        tput "$@" 2>/dev/null || true
+    fi
+}
 
 # Hide Cursor
-tput civis
+safe_tput civis
 
-# Cleanup function to restore cursor and clear screen on exit
 cleanup() {
-    tput cnorm
-    tput sgr0
-    clear
+    safe_tput cnorm
+    safe_tput sgr0
+    if [ "$RUN_ONCE" -eq 0 ]; then
+        clear 2>/dev/null || true
+    fi
     exit 0
 }
 trap cleanup SIGINT SIGTERM
 
 # --- Colors & Styles ---
-BOLD=$(tput bold)
-RESET=$(tput sgr0)
-GREEN=$(tput setaf 2)
-RED=$(tput setaf 1)
-YELLOW=$(tput setaf 3)
-BLUE=$(tput setaf 4)
-CYAN=$(tput setaf 6)
-WHITE=$(tput setaf 7)
-ORANGE=$(tput setaf 208) # Orange (Bright Yellow fallback)
-if [ -z "$ORANGE" ]; then ORANGE=$(tput setaf 3); fi
-BG_GREY=$(tput setab 0) # Usually black/dark grey
+BOLD=$(safe_tput bold)
+RESET=$(safe_tput sgr0)
+GREEN=$(safe_tput setaf 2)
+RED=$(safe_tput setaf 1)
+YELLOW=$(safe_tput setaf 3)
+BLUE=$(safe_tput setaf 4)
+CYAN=$(safe_tput setaf 6)
+WHITE=$(safe_tput setaf 7)
+ORANGE=$(safe_tput setaf 208)
+if [ -z "$ORANGE" ]; then ORANGE="$YELLOW"; fi
+BG_GREY=$(safe_tput setab 0)
 
 # --- Helper Functions ---
 
 # Draw a bar chart
-# Usage: draw_bar <percentage> <width> <color_code>
+# Usage: draw_bar <percentage> <width> [color_override]
 draw_bar() {
-    local percent=$1
-    local width=$2
-    local color=$3
-    
+    local percent=${1:-0}
+    local width=${2:-20}
+    local override_color=${3:-}
+
+    if [ "$percent" -lt 0 ]; then percent=0; fi
+    if [ "$percent" -gt 100 ]; then percent=100; fi
+
     local filled_len=$(( (percent * width) / 100 ))
-    local empty_len=$(( width - filled_len ))
-    
-    # Cap filled_len at width
     if [ "$filled_len" -gt "$width" ]; then filled_len=$width; fi
     if [ "$filled_len" -lt 0 ]; then filled_len=0; fi
+    local empty_len=$(( width - filled_len ))
 
-    local color=$GREEN
-    if [ "$percent" -ge 50 ]; then color=$YELLOW; fi
-    if [ "$percent" -ge 75 ]; then color=$ORANGE; fi
-    if [ "$percent" -ge 90 ]; then color=$RED; fi
+    local bar_color="$override_color"
+    if [ -z "$bar_color" ]; then
+        bar_color="$GREEN"
+        if [ "$percent" -ge 50 ]; then bar_color="$YELLOW"; fi
+        if [ "$percent" -ge 75 ]; then bar_color="$ORANGE"; fi
+        if [ "$percent" -ge 90 ]; then bar_color="$RED"; fi
+    fi
 
-    printf "%s" "$color"
+    printf "%s" "$bar_color"
+    local i
     for ((i=0; i<filled_len; i++)); do printf "█"; done
-    printf "%s" "$RESET${BG_GREY}"
+    printf "%s" "${RESET}${BG_GREY}"
     for ((i=0; i<empty_len; i++)); do printf "░"; done
     printf "%s" "$RESET"
 }
 
 move_cursor() {
-    tput cup $1 $2
+    safe_tput cup "$1" "$2"
+}
+
+human_readable_speed() {
+    local bytes=${1:-0}
+    if [ "$bytes" -lt 0 ]; then bytes=0; fi
+    if [ "$bytes" -ge 1048576 ]; then
+        echo "$((bytes / 1048576)) MB/s"
+    else
+        echo "$((bytes / 1024)) KB/s"
+    fi
 }
 
 # --- Data Collection ---
 
-get_cpu_usage() {
-    # Read /proc/stat
-    # Line 1: cpu  user nice system idle iowait irq softirq steal guest guest_nice
-    read -r cpu user nice system idle iowait irq softirq steal guest guest_nice < /proc/stat
-    
-    # Calculate totals
+# Updates CPU_USAGE, PREV_IDLE, and PREV_TOTAL in the current shell (no subshell)
+update_cpu_usage() {
+    local _cpu user nice system idle iowait irq softirq steal _guest _guest_nice
+    read -r _cpu user nice system idle iowait irq softirq steal _guest _guest_nice < /proc/stat
+
     local total_idle=$((idle + iowait))
     local total_non_idle=$((user + nice + system + irq + softirq + steal))
     local total=$((total_idle + total_non_idle))
-    
-    # Calculate diff from previous (using global vars)
+
     local diff_idle=$((total_idle - PREV_IDLE))
     local diff_total=$((total - PREV_TOTAL))
-    
-    # Avoid division by zero
-    if [ "$diff_total" -eq 0 ]; then
-        echo "0"
+
+    if [ "$diff_total" -le 0 ]; then
+        CPU_USAGE=0
     else
-        local usage=$(( (1000 * (diff_total - diff_idle) / diff_total + 5) / 10 ))
-        echo "$usage"
+        CPU_USAGE=$(( (1000 * (diff_total - diff_idle) / diff_total + 5) / 10 ))
     fi
-    
-    # Update previous values for next run
+
     PREV_IDLE=$total_idle
     PREV_TOTAL=$total
 }
 
 get_mem_usage() {
-    # returns: percent used_human total_human
-    # Using free command which is fairly standard
-    # Output format varies, but usually:
-    #              total        used        free      shared  buff/cache   available
-    # Mem:       16303232     6486844     2742136      622036     7074252     8882760
-    
-    local free_out=$(free -m | grep "Mem:")
-    local total=$(echo "$free_out" | awk '{print $2}')
-    local used=$(echo "$free_out" | awk '{print $3}')
-    
-    if [ "$total" -eq 0 ]; then echo "0 0M 0M"; return; fi
-    
-    local percent=$(( (used * 100) / total ))
+    local free_out total used percent
+    free_out=$(free -m 2>/dev/null | awk '/^Mem:/ {print $2, $3}')
+    read -r total used <<< "$free_out"
+    total=${total:-0}
+    used=${used:-0}
+
+    if [ "$total" -le 0 ]; then
+        echo "0 0M 0M"
+        return
+    fi
+
+    percent=$(( (used * 100) / total ))
     echo "$percent ${used}M ${total}M"
 }
 
 get_load_avg() {
-    cat /proc/loadavg | awk '{print $1" "$2" "$3}'
+    awk '{print $1, $2, $3}' /proc/loadavg
 }
 
 get_disk_io() {
-    # Returns read_kb_s write_kb_s
-    # /proc/diskstats columns for sector read (6) and sector write (10)
-    # usually 1 sector = 512 bytes
-    local sectors=$(awk '{r+=$6; w+=$10} END {print r, w}' /proc/diskstats)
-    echo "$sectors"
+    if [ -r /proc/diskstats ]; then
+        awk '{r+=$6; w+=$10} END {printf "%d %d\n", r, w}' /proc/diskstats
+    else
+        echo "0 0"
+    fi
+}
+
+get_net_totals() {
+    awk -F'[: ]+' '/:/ {rx+=$3; tx+=$11} END {printf "%d %d\n", rx, tx}' /proc/net/dev
+}
+
+get_ip() {
+    local ip=""
+    if command -v hostname >/dev/null 2>&1; then
+        ip=$(hostname -I 2>/dev/null | awk '{print $1}')
+    fi
+    if [ -z "$ip" ] && command -v ip >/dev/null 2>&1; then
+        ip=$(ip -4 addr show 2>/dev/null | awk '/inet / && $2 !~ /^127\./ {sub(/\/.*/, "", $2); print $2; exit}')
+    fi
+    echo "${ip:-Unknown}"
 }
 
 # --- State Initialization ---
 PREV_TOTAL=0
 PREV_IDLE=0
-PREV_RX=0
-PREV_TX=0
+CPU_USAGE=0
 PREV_TIME=$(date +%s)
 PREV_DISK_IO=$(get_disk_io)
+read -r PREV_RX PREV_TX <<< "$(get_net_totals)"
 
-# Run once to initialize "prev" values
-read -r cpu user nice system idle iowait irq softirq steal guest guest_nice < /proc/stat
+# Seed CPU baseline, then wait briefly if running --once so delta is meaningful
+read -r _ user nice system idle iowait irq softirq steal _ _ < /proc/stat
 PREV_IDLE=$((idle + iowait))
 PREV_TOTAL=$((user + nice + system + idle + iowait + irq + softirq + steal))
+if [ "$RUN_ONCE" -eq 1 ]; then
+    sleep 0.2
+fi
 
-# Initialize Network
-read -r _ _ PREV_RX _ _ _ _ _ _ PREV_TX _ < <(grep ":" /proc/net/dev | awk '{rx+=$2; tx+=$10} END {print "Total", "0", rx, "0", "0", "0", "0", "0", "0", tx, "0"}')
+MY_IP=$(get_ip)
 
-# Helper to get IP
-GET_IP() {
-    # Try hostname -I (common on Linux)
-    local ip=$(hostname -I 2>/dev/null | awk '{print $1}')
-    if [ -z "$ip" ]; then
-        # Fallback to ip addr
-        ip=$(ip -4 addr show | grep -v "127.0.0.1" | grep -oP '(?<=inet\s)\d+(\.\d+){3}' | head -n 1)
-    fi
-    echo "${ip:-Unknown}"
-}
-MY_IP=$(GET_IP)
-
-# Services to monitor (customize this list)
-SERVICES=("sshd" "systemd-journald" "systemd-resolved" "systemd-logind" "docker" "cron")
-
-# --- UI Layout Helpers ---
 get_layout() {
     local cols=$1
     if [ "$cols" -lt 100 ]; then
@@ -167,193 +231,187 @@ get_layout() {
 
 # --- Main Loop ---
 while true; do
-    # 1. Update terminal size
-    ROWS=$(tput lines)
-    COLS=$(tput cols)
-    
-    # Calculate column split (roughly half)
+    ROWS=$(safe_tput lines)
+    COLS=$(safe_tput cols)
+    ROWS=${ROWS:-24}
+    COLS=${COLS:-100}
     HALF_COLS=$((COLS / 2))
-    
-    # 2. Collect Data
+
     TIMESTAMP=$(date "+%H:%M:%S")
-    HOSTNAME=$(hostname)
+    HOSTNAME_VAL=$(hostname 2>/dev/null || echo "unknown")
     OS=$(uname -sr)
-    UPTIME=$(uptime -p | sed 's/up //')
+    UPTIME=$(uptime -p 2>/dev/null | sed 's/^up //' || uptime | awk -F'up ' '{print $2}' | awk -F',' '{print $1}')
     LOAD=$(get_load_avg)
-    SYS_STATE=$(systemctl is-system-running 2>/dev/null || echo "unknown")
-    
-    CPU_USAGE=$(get_cpu_usage)
-    
+    if command -v systemctl >/dev/null 2>&1; then
+        SYS_STATE=$(systemctl is-system-running 2>/dev/null || echo "unknown")
+    else
+        SYS_STATE="n/a"
+    fi
+
+    update_cpu_usage
+
     MEM_DATA=$(get_mem_usage)
     read -r MEM_PCT MEM_USED MEM_TOTAL <<< "$MEM_DATA"
-    
-    # Network Calc
+
     CURR_TIME=$(date +%s)
     TIME_DIFF=$((CURR_TIME - PREV_TIME))
-    if [ "$TIME_DIFF" -eq 0 ]; then TIME_DIFF=1; fi # avoid div 0
-    
-    # Sum up all interfaces for total traffic
-    read -r _ _ CURR_RX _ _ _ _ _ _ CURR_TX _ < <(grep ":" /proc/net/dev | awk '{rx+=$2; tx+=$10} END {print "Total", "0", rx, "0", "0", "0", "0", "0", "0", tx, "0"}')
-    
+    if [ "$TIME_DIFF" -le 0 ]; then TIME_DIFF=1; fi
+
+    read -r CURR_RX CURR_TX <<< "$(get_net_totals)"
     RX_DIFF=$((CURR_RX - PREV_RX))
     TX_DIFF=$((CURR_TX - PREV_TX))
-    
-    RX_RATE=$((RX_DIFF / TIME_DIFF))
-    TX_RATE=$((TX_DIFF / TIME_DIFF))
-    
-    # Convert to KB/s or MB/s
-    human_readable_speed() {
-        local bytes=$1
-        if [ "$bytes" -gt 1048576 ]; then
-            echo "$((bytes / 1048576)) MB/s"
-        else
-            echo "$((bytes / 1024)) KB/s"
-        fi
-    }
-    
-    RX_SPEED=$(human_readable_speed $RX_RATE)
-    TX_SPEED=$(human_readable_speed $TX_RATE)
-    
-    # Disk IO Calc
-    read -r CURR_R CURR_W <<< $(get_disk_io)
-    read -r PREV_R PREV_W <<< "$PREV_DISK_IO"
-    R_DIFF=$(( (CURR_R - PREV_R) * 512 / TIME_DIFF ))
-    W_DIFF=$(( (CURR_W - PREV_W) * 512 / TIME_DIFF ))
-    R_SPEED=$(human_readable_speed $R_DIFF)
-    W_SPEED=$(human_readable_speed $W_DIFF)
-    PREV_DISK_IO="$CURR_R $CURR_W"
+    if [ "$RX_DIFF" -lt 0 ]; then RX_DIFF=0; fi
+    if [ "$TX_DIFF" -lt 0 ]; then TX_DIFF=0; fi
 
+    RX_SPEED=$(human_readable_speed $((RX_DIFF / TIME_DIFF)))
+    TX_SPEED=$(human_readable_speed $((TX_DIFF / TIME_DIFF)))
+
+    read -r CURR_R CURR_W <<< "$(get_disk_io)"
+    read -r PREV_R PREV_W <<< "$PREV_DISK_IO"
+    R_SECTORS=$((CURR_R - PREV_R))
+    W_SECTORS=$((CURR_W - PREV_W))
+    if [ "$R_SECTORS" -lt 0 ]; then R_SECTORS=0; fi
+    if [ "$W_SECTORS" -lt 0 ]; then W_SECTORS=0; fi
+
+    R_SPEED=$(human_readable_speed $((R_SECTORS * 512 / TIME_DIFF)))
+    W_SPEED=$(human_readable_speed $((W_SECTORS * 512 / TIME_DIFF)))
+
+    PREV_DISK_IO="$CURR_R $CURR_W"
     PREV_RX=$CURR_RX
     PREV_TX=$CURR_TX
     PREV_TIME=$CURR_TIME
-    
-    LAYOUT=$(get_layout $COLS)
 
-    # 3. Draw UI
-    clear
-    
+    LAYOUT=$(get_layout "$COLS")
+
+    if [ "$RUN_ONCE" -eq 0 ]; then
+        clear 2>/dev/null || true
+    fi
+
     # Header
     move_cursor 1 2
     echo "${BOLD}${CYAN} SERVER PERFORMANCE MONITOR ${RESET}"
     move_cursor 1 $((COLS - 20))
     echo "${WHITE}$TIMESTAMP${RESET}"
-    
+
     move_cursor 3 2
-    echo "Host: ${BOLD}$HOSTNAME${RESET} ($MY_IP)"
+    echo "Host: ${BOLD}$HOSTNAME_VAL${RESET} ($MY_IP)"
     move_cursor 3 $((HALF_COLS + 2))
     echo "OS: $OS"
     move_cursor 4 2
     echo "Uptime: $UPTIME"
     move_cursor 4 $((HALF_COLS + 2))
     echo "Load Avg: $LOAD | State: ${CYAN}$SYS_STATE${RESET}"
-    
-    # Horizontal Line
-    move_cursor 5 0
-    line_char="─"
-    for ((i=0; i<COLS; i++)); do printf "%s" "$line_char"; done
 
-    # Calculate Disk Usage once for both layouts
-    read -r total_kb used_kb <<< $(df -k | grep -vE '^Filesystem|tmpfs|cdrom|loop|udev|overlay' | awk '{t+=$2; u+=$3} END {print t, u}')
+    move_cursor 5 0
+    for ((i=0; i<COLS; i++)); do printf "─"; done
+    printf "\n"
+
+    read -r total_kb used_kb <<< "$(df -Pk | awk '!/^(Filesystem|tmpfs|cdrom|loop|udev|overlay)/ {t+=$2; u+=$3} END {printf "%d %d\n", t, u}')"
+    total_kb=${total_kb:-0}
+    used_kb=${used_kb:-0}
     disk_pct=$(( (used_kb * 100) / (total_kb + 1) ))
 
-    # --- CONTENT RENDERING ---
     if [ "$LAYOUT" = "double" ]; then
-        # CPU
         move_cursor 7 2
         echo "${BOLD}CPU USAGE${RESET}"
         move_cursor 8 2
         printf "%3s%% " "$CPU_USAGE"
         draw_bar "$CPU_USAGE" 30
-        
-        # Memory
+        printf "\n"
+
         move_cursor 10 2
         echo "${BOLD}MEMORY USAGE${RESET}"
         move_cursor 11 2
         printf "%3s%% " "$MEM_PCT"
         draw_bar "$MEM_PCT" 30
         echo " ($MEM_USED / $MEM_TOTAL)"
-        
-        # Services
+
         move_cursor 13 2
         echo "${BOLD}SERVICE STATUS${RESET}"
         svc_row=14
         for svc in "${SERVICES[@]}"; do
-            systemctl is-active --quiet "$svc" && status="${GREEN}● Active${RESET}" || status="${RED}● Inactive${RESET}"
-            move_cursor $svc_row 2
-            printf "%-15s %s" "$svc" "$status"
+            if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet "$svc" 2>/dev/null; then
+                status="${GREEN}● Active${RESET}"
+            else
+                status="${RED}● Inactive${RESET}"
+            fi
+            move_cursor "$svc_row" 2
+            printf "%-15s %s\n" "$svc" "$status"
             svc_row=$((svc_row + 1))
         done
 
-        # Network & Storage
         move_cursor 7 $((HALF_COLS + 2))
         echo "${BOLD}NETWORK & STORAGE${RESET}"
         move_cursor 8 $((HALF_COLS + 2))
         echo "Net ↓: ${GREEN}$RX_SPEED${RESET} ↑: ${BLUE}$TX_SPEED${RESET}"
         move_cursor 9 $((HALF_COLS + 2))
         echo "Disk R: ${GREEN}$R_SPEED${RESET} W: ${BLUE}$W_SPEED${RESET}"
-        
-        # Latency
+
         move_cursor 10 $((HALF_COLS + 2))
-        PING_TARGET=${1:-8.8.8.8}
-        ping -c 1 -W 1 "$PING_TARGET" &>/dev/null && \
-            latency=$(ping -c 1 -W 1 "$PING_TARGET" | grep "time=" | awk -F'time=' '{print $2}' | awk '{print $1}') && \
-            echo "Ping ($PING_TARGET): ${CYAN}${latency} ms${RESET}" || \
+        if ping_out=$(ping -c 1 -W 1 "$PING_TARGET" 2>/dev/null); then
+            latency=$(echo "$ping_out" | awk -F'time=' 'NF>1 {split($2, a, " "); print a[1]; exit}')
+            echo "Ping ($PING_TARGET): ${CYAN}${latency:-?} ms${RESET}"
+        else
             echo "Ping ($PING_TARGET): ${RED}Offline${RESET}"
-        
-        # Disk Usage
+        fi
+
         move_cursor 11 $((HALF_COLS + 2))
         echo "${BOLD}DISK UTILIZATION${RESET}"
         move_cursor 12 $((HALF_COLS + 2))
-        draw_bar "$disk_pct" 20 
+        draw_bar "$disk_pct" 20
         echo " $disk_pct% ($((used_kb/1048576))G/$((total_kb/1048576))G)"
 
-        # Footers (CPU vs MEM)
         PROCESS_ROW=22
         move_cursor $((PROCESS_ROW - 1)) 0
         for ((i=0; i<COLS; i++)); do printf "─"; done
-        
+        printf "\n"
+
         move_cursor $PROCESS_ROW 2
         echo "${BOLD}TOP CPU PROCESSES${RESET}"
         move_cursor $((PROCESS_ROW + 1)) 2
-        printf "%-8s %-15s %-6s" "PID" "CMD" "%CPU"
-        
+        printf "%-8s %-15s %-6s\n" "PID" "CMD" "%CPU"
+
         row=$((PROCESS_ROW + 2))
-        ps -eo pid,comm,pcpu --sort=-pcpu | head -n 6 | tail -n 5 | while read -r pid comm pcpu; do
-            move_cursor $row 2
-            printf "%-8s %-15s %-6s" "$pid" "${comm:0:15}" "$pcpu"
+        while read -r pid comm pcpu; do
+            move_cursor "$row" 2
+            printf "%-8s %-15s %-6s\n" "$pid" "${comm:0:15}" "$pcpu"
             row=$((row + 1))
-        done
+        done < <(ps -eo pid,comm,pcpu --sort=-pcpu | awk 'NR>1 && NR<=6')
 
         move_cursor $PROCESS_ROW $((HALF_COLS + 2))
         echo "${BOLD}TOP MEM PROCESSES${RESET}"
         move_cursor $((PROCESS_ROW + 1)) $((HALF_COLS + 2))
-        printf "%-8s %-15s %-6s" "PID" "CMD" "%MEM"
-        
+        printf "%-8s %-15s %-6s\n" "PID" "CMD" "%MEM"
+
         row=$((PROCESS_ROW + 2))
-        ps -eo pid,comm,pmem --sort=-pmem | head -n 6 | tail -n 5 | while read -r pid comm pmem; do
-            move_cursor $row $((HALF_COLS + 2))
-            printf "%-8s %-15s %-6s" "$pid" "${comm:0:15}" "$pmem"
+        while read -r pid comm pmem; do
+            move_cursor "$row" $((HALF_COLS + 2))
+            printf "%-8s %-15s %-6s\n" "$pid" "${comm:0:15}" "$pmem"
             row=$((row + 1))
-        done
+        done < <(ps -eo pid,comm,pmem --sort=-pmem | awk 'NR>1 && NR<=6')
     else
-        # Single Column Layout
         curr_row=6
         move_cursor $curr_row 2 && echo "System State: ${CYAN}$SYS_STATE${RESET}" && curr_row=$((curr_row+2))
-        move_cursor $curr_row 2 && echo "CPU:" && move_cursor $((curr_row+1)) 2 && draw_bar "$CPU_USAGE" 40 && curr_row=$((curr_row+2))
-        move_cursor $curr_row 2 && echo "MEM: ($MEM_USED/$MEM_TOTAL)" && move_cursor $((curr_row+1)) 2 && draw_bar "$MEM_PCT" 40 && curr_row=$((curr_row+3))
+        move_cursor $curr_row 2 && echo "CPU:" && move_cursor $((curr_row+1)) 2 && draw_bar "$CPU_USAGE" 40 && echo " ${CPU_USAGE}%" && curr_row=$((curr_row+2))
+        move_cursor $curr_row 2 && echo "MEM: ($MEM_USED/$MEM_TOTAL)" && move_cursor $((curr_row+1)) 2 && draw_bar "$MEM_PCT" 40 && echo " ${MEM_PCT}%" && curr_row=$((curr_row+3))
         move_cursor $curr_row 2 && echo "Net ↓$RX_SPEED ↑$TX_SPEED | Disk R$R_SPEED W$W_SPEED" && curr_row=$((curr_row+2))
         move_cursor $curr_row 2 && echo "DISK USAGE:" && move_cursor $((curr_row+1)) 2 && draw_bar "$disk_pct" 40 && echo " $disk_pct%" && curr_row=$((curr_row+3))
-        
+
         move_cursor $curr_row 2 && echo "${BOLD}TOP PROCESSES (CPU)${RESET}" && curr_row=$((curr_row+1))
-        ps -eo pid,comm,pcpu --sort=-pcpu | head -n 4 | tail -n 3 | while read -r pid comm pcpu; do
-            move_cursor $curr_row 2 && printf "%-8s %-15s %-6s" "$pid" "${comm:0:15}" "$pcpu"
+        while read -r pid comm pcpu; do
+            move_cursor "$curr_row" 2 && printf "%-8s %-15s %-6s\n" "$pid" "${comm:0:15}" "$pcpu"
             curr_row=$((curr_row+1))
-        done
+        done < <(ps -eo pid,comm,pcpu --sort=-pcpu | awk 'NR>1 && NR<=4')
     fi
 
-    # Footer
-    move_cursor $((ROWS-1)) 2
+    if [ "$RUN_ONCE" -eq 1 ]; then
+        safe_tput cnorm
+        safe_tput sgr0
+        exit 0
+    fi
+
+    move_cursor $((ROWS - 1)) 2
     echo "${WHITE}Press Ctrl+C to exit${RESET}"
 
-    sleep 10
+    sleep "$REFRESH_INTERVAL"
 done
